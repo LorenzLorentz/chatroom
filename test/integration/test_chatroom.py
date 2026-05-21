@@ -1,0 +1,230 @@
+import base64
+import hashlib
+import os
+import socket
+import struct
+import subprocess
+import time
+import unittest
+
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+SERVER = os.path.join(ROOT, "build", "chat_server")
+
+
+def free_port():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def percent_encode(value):
+    safe = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    data = value.encode("utf-8") if isinstance(value, str) else value
+    out = []
+    for byte in data:
+        if byte in safe:
+            out.append(chr(byte))
+        else:
+            out.append("%{:02X}".format(byte))
+    return "".join(out)
+
+
+def percent_decode(value):
+    data = bytearray()
+    i = 0
+    while i < len(value):
+        if value[i] != "%":
+            data.append(ord(value[i]))
+            i += 1
+        else:
+            data.append(int(value[i + 1 : i + 3], 16))
+            i += 3
+    return data.decode("utf-8")
+
+
+def encode_frame(fields):
+    lines = ["CHAT/1"]
+    for key in sorted(fields.keys()):
+        lines.append("{}={}".format(key, percent_encode(str(fields[key]))))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def decode_frame(payload):
+    text = payload.decode("utf-8")
+    lines = text.splitlines()
+    if not lines or lines[0] != "CHAT/1":
+        raise AssertionError("bad protocol payload: {!r}".format(text))
+    fields = {}
+    for line in lines[1:]:
+        if not line:
+            continue
+        key, value = line.split("=", 1)
+        fields[key] = percent_decode(value)
+    return fields
+
+
+def recv_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError("socket closed")
+        data.extend(chunk)
+    return bytes(data)
+
+
+class ProtoClient:
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+        self.sock.settimeout(2)
+        self.next_id = 1
+
+    def close(self):
+        self.sock.close()
+
+    def send_fields(self, fields):
+        payload = encode_frame(fields)
+        self.sock.sendall(struct.pack("!I", len(payload)) + payload)
+
+    def recv(self):
+        header = recv_exact(self.sock, 4)
+        size = struct.unpack("!I", header)[0]
+        payload = recv_exact(self.sock, size)
+        return decode_frame(payload)
+
+    def request(self, command, **fields):
+        request_id = "t{}".format(self.next_id)
+        self.next_id += 1
+        request = {
+            "type": "REQUEST",
+            "version": "1",
+            "request_id": request_id,
+            "command": command,
+        }
+        request.update(fields)
+        self.send_fields(request)
+        while True:
+            frame = self.recv()
+            if frame.get("type") == "RESPONSE" and frame.get("request_id") == request_id:
+                return frame
+
+    def recv_event(self, name=None):
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            frame = self.recv()
+            if frame.get("type") != "EVENT":
+                continue
+            if name is None or frame.get("event") == name:
+                return frame
+        raise AssertionError("event not received: {}".format(name))
+
+
+class ChatroomIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self.port = free_port()
+        self.server = subprocess.Popen(
+            [SERVER, "--host", "127.0.0.1", "--port", str(self.port)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                sock = socket.create_connection(("127.0.0.1", self.port), timeout=0.2)
+                sock.close()
+                return
+            except OSError:
+                if self.server.poll() is not None:
+                    stdout, stderr = self.server.communicate(timeout=1)
+                    raise AssertionError("server exited\nstdout={}\nstderr={}".format(stdout, stderr))
+                time.sleep(0.05)
+        raise AssertionError("server did not start")
+
+    def tearDown(self):
+        self.server.terminate()
+        try:
+            self.server.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.server.kill()
+            self.server.communicate(timeout=2)
+
+    def test_chat_features_and_file_transfer(self):
+        alice = ProtoClient(self.port)
+        bob = ProtoClient(self.port)
+        try:
+            self.assertEqual("201", alice.request("REGISTER", user="alice", password="pw1")["code"])
+            self.assertEqual("201", bob.request("REGISTER", user="bob", password="pw2")["code"])
+            self.assertEqual("409", alice.request("REGISTER", user="alice", password="pw1")["code"])
+
+            self.assertEqual("200", alice.request("LOGIN", user="alice", password="pw1")["code"])
+            self.assertEqual("200", bob.request("LOGIN", user="bob", password="pw2")["code"])
+            self.assertEqual("200", alice.request("JOIN", room="general")["code"])
+            self.assertEqual("200", bob.request("JOIN", room="general")["code"])
+
+            send = alice.request("SEND", room="general", text="hello bob", mentions="bob")
+            self.assertEqual("201", send["code"])
+            message_id = send["message_id"]
+            bob_message = bob.recv_event("MESSAGE")
+            self.assertEqual(message_id, bob_message["message_id"])
+            self.assertEqual("alice", bob_message["sender"])
+            self.assertEqual("bob", bob_message["mentions"])
+
+            quote = alice.request("SEND", room="general", text="quoted reply", quote_id=message_id)
+            self.assertEqual("201", quote["code"])
+            quoted_event = bob.recv_event("MESSAGE")
+            self.assertEqual(message_id, quoted_event["quote_id"])
+
+            self.assertEqual("200", alice.request("JOIN", room="archive")["code"])
+            forwarded = alice.request("FORWARD", message_id=quote["message_id"], target_room="archive")
+            self.assertEqual("201", forwarded["code"])
+            alice_forward_event = alice.recv_event("MESSAGE")
+            self.assertEqual("forward", alice_forward_event["kind"])
+            self.assertEqual(quote["message_id"], alice_forward_event["forward_from"])
+
+            recall = alice.request("RECALL", message_id=message_id)
+            self.assertEqual("200", recall["code"])
+            recalled_event = bob.recv_event("RECALL")
+            self.assertEqual(message_id, recalled_event["message_id"])
+
+            payload = b"sample file bytes\nwith newline"
+            checksum = hashlib.sha256(payload).hexdigest()
+            offer = alice.request(
+                "FILE_OFFER",
+                room="general",
+                filename="sample.txt",
+                size=str(len(payload)),
+                checksum=checksum,
+            )
+            self.assertEqual("201", offer["code"])
+            transfer_id = offer["transfer_id"]
+            bob_offer = bob.recv_event("FILE_OFFER")
+            self.assertEqual(transfer_id, bob_offer["transfer_id"])
+
+            chunk = alice.request(
+                "FILE_CHUNK",
+                transfer_id=transfer_id,
+                seq="0",
+                data=base64.b64encode(payload).decode("ascii"),
+            )
+            self.assertEqual("200", chunk["code"])
+            done = alice.request("FILE_DONE", transfer_id=transfer_id)
+            self.assertEqual("200", done["code"])
+            bob_done = bob.recv_event("FILE_DONE")
+            self.assertEqual(checksum, bob_done["checksum"])
+
+            custom = alice.request("CUSTOM", name="PING", data="hello")
+            self.assertEqual("200", custom["code"])
+            self.assertEqual("PING", custom["name"])
+            self.assertEqual("hello", custom["data"])
+        finally:
+            alice.close()
+            bob.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

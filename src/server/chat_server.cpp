@@ -70,6 +70,7 @@ void ChatServer::Connection::authenticate(const std::string& user) {
     std::lock_guard<std::mutex> lock(state_mutex);
     authenticated = true;
     username = user;
+    rooms.clear();
     rooms.insert("general");
 }
 
@@ -78,9 +79,15 @@ void ChatServer::Connection::join_room(const std::string& room) {
     rooms.insert(room);
 }
 
+bool ChatServer::Connection::leave_room(const std::string& room) {
+    std::lock_guard<std::mutex> lock(state_mutex);
+    return rooms.erase(room) > 0;
+}
+
 ChatServer::ChatServer(std::string host, std::uint16_t port)
     : host_(std::move(host)),
       port_(port),
+      rooms_({"general"}),
       next_connection_id_(1),
       next_message_id_(1),
       next_transfer_id_(1) {}
@@ -140,8 +147,12 @@ void ChatServer::handle_request(const std::shared_ptr<Connection>& connection, c
         handle_register(connection, request);
     } else if (command == "LOGIN") {
         handle_login(connection, request);
+    } else if (command == "CREATE") {
+        handle_create(connection, request);
     } else if (command == "JOIN") {
         handle_join(connection, request);
+    } else if (command == "LEAVE") {
+        handle_leave(connection, request);
     } else if (command == "SEND") {
         handle_send(connection, request);
     } else if (command == "RECALL") {
@@ -200,23 +211,60 @@ void ChatServer::handle_login(const std::shared_ptr<Connection>& connection, con
         return;
     }
 
-    bool authenticated = false;
+    comm::ResponseCode error_code = comm::ResponseCode::Ok;
+    std::string error_message;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = users_.find(user);
-        if (it != users_.end() && it->second.password_hash == password_hash(it->second.salt, password)) {
-            authenticated = true;
+        if (connection->is_authenticated()) {
+            error_code = comm::ResponseCode::Conflict;
+            error_message = "already logged in";
+        } else if (it == users_.end() || it->second.password_hash != password_hash(it->second.salt, password)) {
+            error_code = comm::ResponseCode::Unauthorized;
+            error_message = "invalid credentials";
+        } else if (active_users_.find(user) != active_users_.end()) {
+            error_code = comm::ResponseCode::Conflict;
+            error_message = "user already logged in";
+        } else {
+            active_users_[user] = connection->id;
+            connection->authenticate(user);
         }
     }
-    if (!authenticated) {
-        send_response(connection, request_id, comm::ResponseCode::Unauthorized, "invalid credentials");
+    if (error_code != comm::ResponseCode::Ok) {
+        send_response(connection, request_id, error_code, error_message);
         return;
     }
 
-    connection->authenticate(user);
     comm::Frame response = comm::make_response(request_id, comm::ResponseCode::Ok, "logged in");
     response.fields["user"] = user;
     response.fields["default_room"] = "general";
+    send_response(response, connection);
+}
+
+void ChatServer::handle_create(const std::shared_ptr<Connection>& connection, const comm::Frame& request) {
+    if (!require_auth(connection, request)) {
+        return;
+    }
+    std::string request_id = request_id_or_zero(request);
+    std::string room = request.get_or("room", "");
+    if (!comm::is_valid_name(room, 64)) {
+        send_response(connection, request_id, comm::ResponseCode::BadRequest, "invalid room");
+        return;
+    }
+
+    bool created = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        created = rooms_.insert(room).second;
+    }
+    if (!created) {
+        send_response(connection, request_id, comm::ResponseCode::Conflict, "room already exists");
+        return;
+    }
+
+    connection->join_room(room);
+    comm::Frame response = comm::make_response(request_id, comm::ResponseCode::Created, "room created");
+    response.fields["room"] = room;
     send_response(response, connection);
 }
 
@@ -224,13 +272,40 @@ void ChatServer::handle_join(const std::shared_ptr<Connection>& connection, cons
     if (!require_auth(connection, request)) {
         return;
     }
+    std::string request_id = request_id_or_zero(request);
     std::string room = request.get_or("room", "");
     if (!comm::is_valid_name(room, 64)) {
-        send_response(connection, request_id_or_zero(request), comm::ResponseCode::BadRequest, "invalid room");
+        send_response(connection, request_id, comm::ResponseCode::BadRequest, "invalid room");
+        return;
+    }
+    if (!require_existing_room(connection, request, room)) {
         return;
     }
     connection->join_room(room);
-    comm::Frame response = comm::make_response(request_id_or_zero(request), comm::ResponseCode::Ok, "joined");
+    comm::Frame response = comm::make_response(request_id, comm::ResponseCode::Ok, "joined");
+    response.fields["room"] = room;
+    send_response(response, connection);
+}
+
+void ChatServer::handle_leave(const std::shared_ptr<Connection>& connection, const comm::Frame& request) {
+    if (!require_auth(connection, request)) {
+        return;
+    }
+    std::string request_id = request_id_or_zero(request);
+    std::string room = request.get_or("room", "");
+    if (!comm::is_valid_name(room, 64)) {
+        send_response(connection, request_id, comm::ResponseCode::BadRequest, "invalid room");
+        return;
+    }
+    if (!require_existing_room(connection, request, room)) {
+        return;
+    }
+    if (!connection->leave_room(room)) {
+        send_response(connection, request_id, comm::ResponseCode::Conflict, "not in room");
+        return;
+    }
+
+    comm::Frame response = comm::make_response(request_id, comm::ResponseCode::Ok, "left");
     response.fields["room"] = room;
     send_response(response, connection);
 }
@@ -245,6 +320,9 @@ void ChatServer::handle_send(const std::shared_ptr<Connection>& connection, cons
     std::string quote_id = request.get_or("quote_id", "");
     if (!comm::is_valid_name(room, 64) || text.empty() || text.size() > kMaxTextLength) {
         send_response(connection, request_id, comm::ResponseCode::BadRequest, "invalid room or text");
+        return;
+    }
+    if (!require_existing_room(connection, request, room)) {
         return;
     }
     if (!require_joined_room(connection, request, room)) {
@@ -350,6 +428,9 @@ void ChatServer::handle_forward(const std::shared_ptr<Connection>& connection, c
         send_response(connection, request_id, comm::ResponseCode::BadRequest, "invalid target room");
         return;
     }
+    if (!require_existing_room(connection, request, target_room)) {
+        return;
+    }
     if (!require_joined_room(connection, request, target_room)) {
         return;
     }
@@ -409,6 +490,9 @@ void ChatServer::handle_file_offer(const std::shared_ptr<Connection>& connection
     if (!comm::is_valid_name(room, 64) || filename.empty() || filename.size() > 128 ||
         !comm::parse_u64(size_text, parsed_size) || parsed_size > kMaxFileSize) {
         send_response(connection, request_id, comm::ResponseCode::BadRequest, "invalid file offer");
+        return;
+    }
+    if (!require_existing_room(connection, request, room)) {
         return;
     }
     if (!require_joined_room(connection, request, room)) {
@@ -559,6 +643,19 @@ bool ChatServer::require_auth(const std::shared_ptr<Connection>& connection, con
     return true;
 }
 
+bool ChatServer::require_existing_room(const std::shared_ptr<Connection>& connection, const comm::Frame& request, const std::string& room) {
+    bool exists = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        exists = rooms_.find(room) != rooms_.end();
+    }
+    if (!exists) {
+        send_response(connection, request_id_or_zero(request), comm::ResponseCode::NotFound, "room not found");
+        return false;
+    }
+    return true;
+}
+
 bool ChatServer::require_joined_room(const std::shared_ptr<Connection>& connection, const comm::Frame& request, const std::string& room) {
     if (!connection->in_room(room)) {
         send_response(connection, request_id_or_zero(request), comm::ResponseCode::Forbidden, "join room first");
@@ -611,6 +708,13 @@ std::vector<std::shared_ptr<ChatServer::Connection>> ChatServer::connections_in_
 
 void ChatServer::remove_connection(std::uint64_t id) {
     std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = active_users_.begin(); it != active_users_.end();) {
+        if (it->second == id) {
+            it = active_users_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     connections_.erase(
         std::remove_if(connections_.begin(), connections_.end(),
                        [id](const std::weak_ptr<Connection>& weak) {

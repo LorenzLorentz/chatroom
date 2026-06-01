@@ -109,6 +109,8 @@ EVENT     服务端广播事件
 共享状态：
 
 - `users_`：内存用户表，存 `salt` 和 `password_hash`。
+- `active_users_`：在线用户表，限制同一账号同时只能绑定一个客户端连接。
+- `rooms_`：内存房间注册表，默认包含 `general`，`CREATE` 负责新增房间，`JOIN` 只加入已存在房间。
 - `messages_`：消息表，供 quote、recall、forward 校验。
 - `transfers_`：文件传输表，保存分片数据和校验信息。
 - `connections_`：弱引用连接表，避免连接对象生命周期循环持有。
@@ -164,7 +166,9 @@ FILE_DONE   服务端校验总大小和 SHA-256，广播 FILE_DONE
 ```text
 /register USER PASSWORD
 /login USER PASSWORD
+/create ROOM
 /join ROOM
+/leave ROOM
 /send ROOM TEXT
 /at ROOM USER1,USER2 TEXT
 /quote ROOM MESSAGE_ID TEXT

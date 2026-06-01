@@ -158,9 +158,17 @@ bool ChatClient::process_line(const std::string& raw_line) {
         fields["password"] = parts[2];
         response = request("LOGIN", fields, 3000);
         print_response(response);
+    } else if (parts[0] == "/create" && parts.size() == 2) {
+        fields["room"] = parts[1];
+        response = request("CREATE", fields, 3000);
+        print_response(response);
     } else if (parts[0] == "/join" && parts.size() == 2) {
         fields["room"] = parts[1];
         response = request("JOIN", fields, 3000);
+        print_response(response);
+    } else if (parts[0] == "/leave" && parts.size() == 2) {
+        fields["room"] = parts[1];
+        response = request("LEAVE", fields, 3000);
         print_response(response);
     } else if (parts[0] == "/send" && parts.size() == 3) {
         fields["room"] = parts[1];
@@ -313,7 +321,9 @@ void ChatClient::print_help() const {
     std::cout << "commands:\n"
               << "  /register USER PASSWORD\n"
               << "  /login USER PASSWORD\n"
+              << "  /create ROOM\n"
               << "  /join ROOM\n"
+              << "  /leave ROOM\n"
               << "  /send ROOM TEXT\n"
               << "  /at ROOM USER1,USER2 TEXT\n"
               << "  /quote ROOM MESSAGE_ID TEXT\n"

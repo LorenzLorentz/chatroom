@@ -31,6 +31,7 @@ private:
         std::string user() const;
         void authenticate(const std::string& user);
         void join_room(const std::string& room);
+        bool leave_room(const std::string& room);
 
         std::uint64_t id;
         comm::Socket socket;
@@ -74,7 +75,9 @@ private:
     void handle_request(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_register(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_login(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
+    void handle_create(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_join(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
+    void handle_leave(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_send(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_recall(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_forward(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
@@ -84,6 +87,7 @@ private:
     void handle_custom(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
 
     bool require_auth(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
+    bool require_existing_room(const std::shared_ptr<Connection>& connection, const comm::Frame& request, const std::string& room);
     bool require_joined_room(const std::shared_ptr<Connection>& connection, const comm::Frame& request, const std::string& room);
     bool send_frame(const std::shared_ptr<Connection>& connection, const comm::Frame& frame);
     bool send_response(const std::shared_ptr<Connection>& connection, const std::string& request_id, comm::ResponseCode code, const std::string& message);
@@ -101,8 +105,10 @@ private:
     std::mutex mutex_;
     std::vector<std::weak_ptr<Connection>> connections_;
     std::unordered_map<std::string, UserRecord> users_;
+    std::unordered_map<std::string, std::uint64_t> active_users_;
     std::unordered_map<std::string, MessageRecord> messages_;
     std::unordered_map<std::string, FileTransfer> transfers_;
+    std::set<std::string> rooms_;
     std::atomic<std::uint64_t> next_connection_id_;
     std::atomic<std::uint64_t> next_message_id_;
     std::atomic<std::uint64_t> next_transfer_id_;

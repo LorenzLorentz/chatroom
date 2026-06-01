@@ -179,7 +179,7 @@ class ChatroomIntegrationTest(unittest.TestCase):
             quoted_event = bob.recv_event("MESSAGE")
             self.assertEqual(message_id, quoted_event["quote_id"])
 
-            self.assertEqual("200", alice.request("JOIN", room="archive")["code"])
+            self.assertEqual("201", alice.request("CREATE", room="archive")["code"])
             forwarded = alice.request("FORWARD", message_id=quote["message_id"], target_room="archive")
             self.assertEqual("201", forwarded["code"])
             alice_forward_event = alice.recv_event("MESSAGE")
@@ -224,6 +224,70 @@ class ChatroomIntegrationTest(unittest.TestCase):
         finally:
             alice.close()
             bob.close()
+
+    def test_room_create_join_leave_and_multi_room_membership(self):
+        alice = ProtoClient(self.port)
+        bob = ProtoClient(self.port)
+        try:
+            self.assertEqual("201", alice.request("REGISTER", user="alice", password="pw1")["code"])
+            self.assertEqual("201", bob.request("REGISTER", user="bob", password="pw2")["code"])
+            self.assertEqual("200", alice.request("LOGIN", user="alice", password="pw1")["code"])
+            self.assertEqual("200", bob.request("LOGIN", user="bob", password="pw2")["code"])
+
+            self.assertEqual("404", bob.request("JOIN", room="project")["code"])
+            created = alice.request("CREATE", room="project")
+            self.assertEqual("201", created["code"])
+            self.assertEqual("project", created["room"])
+            self.assertEqual("409", bob.request("CREATE", room="project")["code"])
+
+            project_send = alice.request("SEND", room="project", text="project hello")
+            self.assertEqual("201", project_send["code"])
+
+            self.assertEqual("200", bob.request("JOIN", room="project")["code"])
+            project_send = alice.request("SEND", room="project", text="project hello again")
+            self.assertEqual("201", project_send["code"])
+            bob_project = bob.recv_event("MESSAGE")
+            self.assertEqual("project", bob_project["room"])
+            self.assertEqual("project hello again", bob_project["text"])
+
+            general_send = alice.request("SEND", room="general", text="general hello")
+            self.assertEqual("201", general_send["code"])
+            bob_general = bob.recv_event("MESSAGE")
+            self.assertEqual("general", bob_general["room"])
+            self.assertEqual("general hello", bob_general["text"])
+
+            self.assertEqual("200", bob.request("LEAVE", room="project")["code"])
+            self.assertEqual("403", bob.request("SEND", room="project", text="after leave")["code"])
+            self.assertEqual("201", bob.request("SEND", room="general", text="still in general")["code"])
+            self.assertEqual("409", bob.request("LEAVE", room="project")["code"])
+            self.assertEqual("404", bob.request("LEAVE", room="missing")["code"])
+        finally:
+            alice.close()
+            bob.close()
+
+    def test_user_cannot_login_from_multiple_connections(self):
+        alice = ProtoClient(self.port)
+        duplicate = ProtoClient(self.port)
+        try:
+            self.assertEqual("201", alice.request("REGISTER", user="alice", password="pw1")["code"])
+            self.assertEqual("201", alice.request("REGISTER", user="bob", password="pw2")["code"])
+            self.assertEqual("200", alice.request("LOGIN", user="alice", password="pw1")["code"])
+
+            self.assertEqual("409", duplicate.request("LOGIN", user="alice", password="pw1")["code"])
+            self.assertEqual("409", alice.request("LOGIN", user="bob", password="pw2")["code"])
+
+            alice.close()
+            deadline = time.time() + 2
+            while True:
+                response = duplicate.request("LOGIN", user="alice", password="pw1")
+                if response["code"] == "200":
+                    break
+                if time.time() >= deadline:
+                    self.assertEqual("200", response["code"])
+                time.sleep(0.05)
+        finally:
+            alice.close()
+            duplicate.close()
 
 
 if __name__ == "__main__":

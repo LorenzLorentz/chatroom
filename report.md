@@ -180,6 +180,8 @@ FILE_DONE   服务端校验总大小和 SHA-256，广播 FILE_DONE
 /quit
 ```
 
+其中 `/send ROOM TEXT` 的 `TEXT` 是 `ROOM` 后面的整段剩余输入，空格、逗号和引号都会作为消息正文的一部分发送。
+
 运行示例：
 
 ```bash

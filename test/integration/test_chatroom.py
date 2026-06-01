@@ -4,12 +4,14 @@ import os
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 import unittest
 
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SERVER = os.path.join(ROOT, "build", "chat_server")
+CLIENT = os.path.join(ROOT, "build", "chat_client")
 
 
 def free_port():
@@ -311,6 +313,38 @@ class ChatroomIntegrationTest(unittest.TestCase):
         finally:
             client.close()
             duplicate.close()
+
+    def test_client_send_uses_rest_of_line_as_text(self):
+        bob = ProtoClient(self.port)
+        script_path = None
+        try:
+            self.assertEqual("201", bob.request("REGISTER", user="bob", password="pw2")["code"])
+            self.assertEqual("200", bob.request("LOGIN", user="bob", password="pw2")["code"])
+
+            with tempfile.NamedTemporaryFile("w", delete=False) as script:
+                script_path = script.name
+                script.write("/register alice pw1\n")
+                script.write("/login alice pw1\n")
+                script.write("/send general rqwi wqeqwi qw q, wqeqw\n")
+                script.write("/send general \"rqer, erqie\"\n")
+
+            process = subprocess.Popen(
+                [CLIENT, "--host", "127.0.0.1", "--port", str(self.port), "--script", script_path],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            first = bob.recv_event("MESSAGE")
+            second = bob.recv_event("MESSAGE")
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(0, process.returncode, "stdout={}\nstderr={}".format(stdout, stderr))
+            self.assertEqual("rqwi wqeqwi qw q, wqeqw", first["text"])
+            self.assertEqual("\"rqer, erqie\"", second["text"])
+        finally:
+            bob.close()
+            if script_path is not None:
+                os.unlink(script_path)
 
 
 if __name__ == "__main__":

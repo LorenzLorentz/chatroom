@@ -141,7 +141,12 @@ bool ChatClient::process_line(const std::string& raw_line) {
         return true;
     }
 
-    std::vector<std::string> parts = split_limit(line, 4);
+    std::vector<std::string> command_parts = split_limit(line, 2);
+    if (command_parts.empty()) {
+        return true;
+    }
+
+    std::vector<std::string> parts = split_limit(line, command_parts[0] == "/send" ? 3 : 4);
     if (parts.empty()) {
         return true;
     }

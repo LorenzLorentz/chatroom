@@ -74,6 +74,18 @@ void ChatServer::Connection::authenticate(const std::string& user) {
     rooms.insert("general");
 }
 
+bool ChatServer::Connection::deauthenticate(std::string& user) {
+    std::lock_guard<std::mutex> lock(state_mutex);
+    if (!authenticated) {
+        return false;
+    }
+    user = username;
+    authenticated = false;
+    username.clear();
+    rooms.clear();
+    return true;
+}
+
 void ChatServer::Connection::join_room(const std::string& room) {
     std::lock_guard<std::mutex> lock(state_mutex);
     rooms.insert(room);
@@ -147,6 +159,8 @@ void ChatServer::handle_request(const std::shared_ptr<Connection>& connection, c
         handle_register(connection, request);
     } else if (command == "LOGIN") {
         handle_login(connection, request);
+    } else if (command == "LOGOUT") {
+        handle_logout(connection, request);
     } else if (command == "CREATE") {
         handle_create(connection, request);
     } else if (command == "JOIN") {
@@ -238,6 +252,30 @@ void ChatServer::handle_login(const std::shared_ptr<Connection>& connection, con
     comm::Frame response = comm::make_response(request_id, comm::ResponseCode::Ok, "logged in");
     response.fields["user"] = user;
     response.fields["default_room"] = "general";
+    send_response(response, connection);
+}
+
+void ChatServer::handle_logout(const std::shared_ptr<Connection>& connection, const comm::Frame& request) {
+    std::string request_id = request_id_or_zero(request);
+    std::string user;
+    bool logged_out = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        logged_out = connection->deauthenticate(user);
+        if (logged_out) {
+            auto it = active_users_.find(user);
+            if (it != active_users_.end() && it->second == connection->id) {
+                active_users_.erase(it);
+            }
+        }
+    }
+    if (!logged_out) {
+        send_response(connection, request_id, comm::ResponseCode::Unauthorized, "login required");
+        return;
+    }
+
+    comm::Frame response = comm::make_response(request_id, comm::ResponseCode::Ok, "logged out");
+    response.fields["user"] = user;
     send_response(response, connection);
 }
 

@@ -289,6 +289,29 @@ class ChatroomIntegrationTest(unittest.TestCase):
             alice.close()
             duplicate.close()
 
+    def test_logout_releases_user_without_closing_connection(self):
+        client = ProtoClient(self.port)
+        duplicate = ProtoClient(self.port)
+        try:
+            self.assertEqual("201", client.request("REGISTER", user="alice", password="pw1")["code"])
+            self.assertEqual("201", client.request("REGISTER", user="bob", password="pw2")["code"])
+            self.assertEqual("200", client.request("LOGIN", user="alice", password="pw1")["code"])
+            self.assertEqual("409", duplicate.request("LOGIN", user="alice", password="pw1")["code"])
+
+            logout = client.request("LOGOUT")
+            self.assertEqual("200", logout["code"])
+            self.assertEqual("alice", logout["user"])
+            self.assertEqual("401", client.request("SEND", room="general", text="after logout")["code"])
+            self.assertEqual("401", client.request("LOGOUT")["code"])
+
+            self.assertEqual("200", duplicate.request("LOGIN", user="alice", password="pw1")["code"])
+            self.assertEqual("409", client.request("LOGIN", user="alice", password="pw1")["code"])
+            self.assertEqual("200", client.request("LOGIN", user="bob", password="pw2")["code"])
+            self.assertEqual("201", client.request("SEND", room="general", text="bob is online")["code"])
+        finally:
+            client.close()
+            duplicate.close()
+
 
 if __name__ == "__main__":
     unittest.main()

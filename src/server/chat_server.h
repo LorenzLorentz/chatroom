@@ -30,6 +30,7 @@ private:
         bool in_room(const std::string& room) const;
         std::string user() const;
         void authenticate(const std::string& user);
+        bool deauthenticate(std::string& user);
         void join_room(const std::string& room);
         bool leave_room(const std::string& room);
 
@@ -75,6 +76,7 @@ private:
     void handle_request(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_register(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_login(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
+    void handle_logout(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_create(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_join(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_leave(const std::shared_ptr<Connection>& connection, const comm::Frame& request);

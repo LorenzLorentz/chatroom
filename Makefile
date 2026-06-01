@@ -1,5 +1,5 @@
 CXX ?= c++
-CXXFLAGS ?= -std=c++14 -Wall -Wextra -pedantic -O2 -pthread -Isrc -Iinclude
+CXXFLAGS ?= -std=c++14 -Wall -Wextra -pedantic -O2 -pthread -MMD -MP -Isrc -Iinclude
 LDFLAGS ?= -pthread
 
 BUILD_DIR := build
@@ -22,6 +22,7 @@ CLIENT_SRC := \
 
 SERVER_OBJ := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SERVER_SRC))
 CLIENT_OBJ := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(CLIENT_SRC))
+DEPS := $(sort $(SERVER_OBJ:.o=.d) $(CLIENT_OBJ:.o=.d))
 
 .PHONY: all clean test
 
@@ -44,3 +45,5 @@ test: all
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+-include $(DEPS)

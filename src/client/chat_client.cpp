@@ -62,6 +62,12 @@ std::size_t command_max_parts(const std::string& command) {
     if (command == "/send" || command == "/custom") {
         return 3;
     }
+    if (command == "/fileinfo") {
+        return 2;
+    }
+    if (command == "/save") {
+        return 3;
+    }
     return 4;
 }
 
@@ -82,6 +88,25 @@ bool read_file(const std::string& path, std::string& data) {
     buffer << input.rdbuf();
     data = buffer.str();
     return true;
+}
+
+bool write_file(const std::string& path, const std::string& data) {
+    std::ofstream output(path.c_str(), std::ios::binary);
+    if (!output) {
+        return false;
+    }
+    output.write(data.data(), static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(output);
+}
+
+bool decode_file_data(const std::string& encoded, const std::string& encoding, std::string& data) {
+    if (encoding == "base64url") {
+        std::string normalized = encoded;
+        std::replace(normalized.begin(), normalized.end(), '-', '+');
+        std::replace(normalized.begin(), normalized.end(), '_', '/');
+        return comm::base64_decode(normalized, data);
+    }
+    return comm::base64_decode(encoded, data);
 }
 
 bool success_response(const comm::Frame& response) {
@@ -455,6 +480,10 @@ bool ChatClient::process_line(const std::string& raw_line) {
         send_file(current_room_snapshot(), parts[1]);
     } else if (parts[0] == "/file" && parts.size() == 3) {
         send_file(parts[1], parts[2]);
+    } else if (parts[0] == "/fileinfo" && parts.size() == 2) {
+        show_file_info(parts[1]);
+    } else if (parts[0] == "/save" && parts.size() == 3) {
+        save_file(parts[1], parts[2]);
     } else if (parts[0] == "/custom" && parts.size() >= 2) {
         fields["name"] = parts[1];
         fields["data"] = parts.size() >= 3 ? parts[2] : "";
@@ -602,8 +631,11 @@ void ChatClient::handle_event(const comm::Frame& event) {
                   << event.get_or("size", "0") << " bytes)" << std::endl;
     } else if (name == "FILE_DONE") {
         std::cout << "[" << event.get_or("room", "?") << "] file complete: "
-                  << event.get_or("filename", "") << " checksum="
-                  << event.get_or("checksum", "") << std::endl;
+                  << event.get_or("filename", "");
+        if (!event.get_or("message_id", "").empty()) {
+            std::cout << " #" << event.get_or("message_id", "");
+        }
+        std::cout << " checksum=" << event.get_or("checksum", "") << std::endl;
     } else {
         std::cout << "event " << name << std::endl;
     }
@@ -656,6 +688,8 @@ void ChatClient::print_help() {
               << "  /recall ROOM MESSAGE_ID\n"
               << "  /forward ROOM MESSAGE_ID TARGET_ROOM\n"
               << "  /file ROOM PATH\n"
+              << "  /fileinfo FILE\n"
+              << "  /save FILE PATH\n"
               << "  /custom NAME DATA\n"
               << "  /quit\n";
 }
@@ -702,6 +736,104 @@ bool ChatClient::send_file(const std::string& room, const std::string& path) {
     response = request("FILE_DONE", done, 5000);
     print_response(response);
     return response.get_or("code", "") == "200";
+}
+
+bool ChatClient::show_file_info(const std::string& file_id) {
+    comm::Fields fields;
+    fields["file_id"] = file_id;
+    comm::Frame response = request("FILE_INFO", fields, 5000);
+    if (!success_response(response)) {
+        print_response(response);
+        return false;
+    }
+
+    std::string filename = response.get_or("filename", "");
+    std::string size = response.get_or("size", "0");
+    std::string format = response.get_or("format", "");
+    if (ui_enabled_.load()) {
+        add_status_line("file " + file_id + ": " + filename + " (" + size + " bytes)");
+        if (format == "text") {
+            std::string preview = response.get_or("preview", "");
+            if (preview.empty()) {
+                add_status_line("preview: <empty>");
+            } else {
+                std::istringstream input(preview);
+                std::string line;
+                while (std::getline(input, line)) {
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    add_status_line("preview: " + line);
+                }
+            }
+        } else {
+            add_status_line("unsupported binary format");
+        }
+        render_ui();
+        return true;
+    }
+
+    std::cout << "filename=" << filename << std::endl;
+    std::cout << "size=" << size << std::endl;
+    if (format == "text") {
+        std::cout << "first_lines:" << std::endl;
+        std::cout << response.get_or("preview", "") << std::endl;
+    } else {
+        std::cout << "unsupported binary format" << std::endl;
+    }
+    return true;
+}
+
+bool ChatClient::save_file(const std::string& file_id, const std::string& path) {
+    comm::Fields fields;
+    fields["file_id"] = file_id;
+    comm::Frame response = request("FILE_GET", fields, 10000);
+    if (!success_response(response)) {
+        print_response(response);
+        return false;
+    }
+
+    std::string data;
+    if (!decode_file_data(response.get_or("data", ""), response.get_or("data_encoding", "base64"), data)) {
+        if (ui_enabled_.load()) {
+            add_status_line("save failed: invalid file data");
+            render_ui();
+        } else {
+            std::cerr << "save failed: invalid file data" << std::endl;
+        }
+        return false;
+    }
+
+    std::string checksum = response.get_or("checksum", "");
+    if (!checksum.empty() && comm::sha256_hex(data) != checksum) {
+        if (ui_enabled_.load()) {
+            add_status_line("save failed: checksum mismatch");
+            render_ui();
+        } else {
+            std::cerr << "save failed: checksum mismatch" << std::endl;
+        }
+        return false;
+    }
+
+    if (!write_file(path, data)) {
+        if (ui_enabled_.load()) {
+            add_status_line("cannot write file: " + path);
+            render_ui();
+        } else {
+            std::cerr << "cannot write file: " << path << std::endl;
+        }
+        return false;
+    }
+
+    std::ostringstream line;
+    line << "saved " << file_id << " to " << path << " (" << data.size() << " bytes)";
+    if (ui_enabled_.load()) {
+        add_status_line(line.str());
+        render_ui();
+    } else {
+        std::cout << line.str() << std::endl;
+    }
+    return true;
 }
 
 bool ChatClient::enable_raw_mode() {
@@ -945,6 +1077,9 @@ void ChatClient::render_ui_locked() {
                  << " (" << (message.size.empty() ? "0" : message.size) << " bytes)";
         } else if (message.type == "FILE_DONE") {
             line << message.time << " file complete: " << message.filename;
+            if (!message.message_id.empty()) {
+                line << " #" << message.message_id;
+            }
             if (!message.checksum.empty()) {
                 line << " checksum=" << message.checksum;
             }
@@ -976,6 +1111,8 @@ void ChatClient::render_ui_locked() {
         right_lines.push_back("/recall ID");
         right_lines.push_back("/forward ID ROOM");
         right_lines.push_back("/file PATH");
+        right_lines.push_back("/fileinfo FILE");
+        right_lines.push_back("/save FILE PATH");
         right_lines.push_back("");
         right_lines.push_back("Account");
         right_lines.push_back("/register USER PW");

@@ -193,7 +193,7 @@ class ChatroomIntegrationTest(unittest.TestCase):
             recalled_event = bob.recv_event("RECALL")
             self.assertEqual(message_id, recalled_event["message_id"])
 
-            payload = b"sample file bytes\nwith newline"
+            payload = b"line1\nline2\nline3\nline4\n"
             checksum = hashlib.sha256(payload).hexdigest()
             offer = alice.request(
                 "FILE_OFFER",
@@ -216,8 +216,87 @@ class ChatroomIntegrationTest(unittest.TestCase):
             self.assertEqual("200", chunk["code"])
             done = alice.request("FILE_DONE", transfer_id=transfer_id)
             self.assertEqual("200", done["code"])
+            file_message_id = done["message_id"]
             bob_done = bob.recv_event("FILE_DONE")
+            self.assertEqual(file_message_id, bob_done["message_id"])
             self.assertEqual(checksum, bob_done["checksum"])
+
+            info = bob.request("FILE_INFO", file_id=file_message_id)
+            self.assertEqual("200", info["code"])
+            self.assertEqual("sample.txt", info["filename"])
+            self.assertEqual(str(len(payload)), info["size"])
+            self.assertEqual("text", info["format"])
+            self.assertEqual("line1\nline2\nline3", info["preview"])
+
+            downloaded = bob.request("FILE_GET", file_id=file_message_id)
+            self.assertEqual("200", downloaded["code"])
+            self.assertEqual("base64url", downloaded["data_encoding"])
+            self.assertEqual(payload, base64.urlsafe_b64decode(downloaded["data"]))
+
+            binary_payload = b"\x00\x01binary"
+            binary_checksum = hashlib.sha256(binary_payload).hexdigest()
+            binary_offer = alice.request(
+                "FILE_OFFER",
+                room="general",
+                filename="blob.bin",
+                size=str(len(binary_payload)),
+                checksum=binary_checksum,
+            )
+            self.assertEqual("201", binary_offer["code"])
+            binary_transfer_id = binary_offer["transfer_id"]
+            self.assertEqual(
+                "200",
+                alice.request(
+                    "FILE_CHUNK",
+                    transfer_id=binary_transfer_id,
+                    seq="0",
+                    data=base64.b64encode(binary_payload).decode("ascii"),
+                )["code"],
+            )
+            binary_done = alice.request("FILE_DONE", transfer_id=binary_transfer_id)
+            self.assertEqual("200", binary_done["code"])
+            binary_info = bob.request("FILE_INFO", file_id=binary_done["message_id"])
+            self.assertEqual("200", binary_info["code"])
+            self.assertEqual("binary", binary_info["format"])
+            self.assertEqual("unsupported binary format", binary_info["message"])
+            self.assertNotIn("preview", binary_info)
+            binary_downloaded = bob.request("FILE_GET", file_id=binary_done["message_id"])
+            self.assertEqual("200", binary_downloaded["code"])
+            self.assertEqual("base64url", binary_downloaded["data_encoding"])
+            self.assertEqual(binary_payload, base64.urlsafe_b64decode(binary_downloaded["data"]))
+
+            script_path = None
+            saved_path = None
+            try:
+                with tempfile.NamedTemporaryFile("w", delete=False) as script:
+                    script_path = script.name
+                    saved = tempfile.NamedTemporaryFile(delete=False)
+                    saved_path = saved.name
+                    saved.close()
+                    script.write("/register carol pw3\n")
+                    script.write("/login carol pw3\n")
+                    script.write("/fileinfo {}\n".format(file_message_id))
+                    script.write("/save {} {}\n".format(file_message_id, saved_path))
+
+                process = subprocess.Popen(
+                    [CLIENT, "--host", "127.0.0.1", "--port", str(self.port), "--script", script_path],
+                    cwd=ROOT,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                stdout, stderr = process.communicate(timeout=5)
+                self.assertEqual(0, process.returncode, "stdout={}\nstderr={}".format(stdout, stderr))
+                self.assertIn("filename=sample.txt", stdout)
+                self.assertIn("first_lines:\nline1\nline2\nline3", stdout)
+                self.assertIn("saved {} to {}".format(file_message_id, saved_path), stdout)
+                with open(saved_path, "rb") as saved_file:
+                    self.assertEqual(payload, saved_file.read())
+            finally:
+                if script_path is not None:
+                    os.unlink(script_path)
+                if saved_path is not None:
+                    os.unlink(saved_path)
 
             custom = alice.request("CUSTOM", name="PING", data="hello")
             self.assertEqual("200", custom["code"])

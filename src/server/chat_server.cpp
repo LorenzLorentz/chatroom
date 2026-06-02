@@ -44,6 +44,46 @@ std::string request_id_or_zero(const comm::Frame& request) {
     return request.get_or("request_id", "0");
 }
 
+bool is_text_data(const std::string& data) {
+    for (unsigned char ch : data) {
+        if (ch == '\0') {
+            return false;
+        }
+        if (ch == '\n' || ch == '\r' || ch == '\t') {
+            continue;
+        }
+        if (ch < 32 || ch == 127) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string first_lines(const std::string& data, std::size_t max_lines) {
+    std::istringstream input(data);
+    std::string line;
+    std::string result;
+    std::size_t count = 0;
+    while (count < max_lines && std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (count != 0) {
+            result.push_back('\n');
+        }
+        result += line;
+        ++count;
+    }
+    return result;
+}
+
+std::string base64url_encode(const std::string& data) {
+    std::string encoded = comm::base64_encode(data);
+    std::replace(encoded.begin(), encoded.end(), '+', '-');
+    std::replace(encoded.begin(), encoded.end(), '/', '_');
+    return encoded;
+}
+
 }  // namespace
 
 ChatServer::Connection::Connection(std::uint64_t connection_id, comm::Socket accepted_socket)
@@ -179,6 +219,10 @@ void ChatServer::handle_request(const std::shared_ptr<Connection>& connection, c
         handle_file_chunk(connection, request);
     } else if (command == "FILE_DONE") {
         handle_file_done(connection, request);
+    } else if (command == "FILE_INFO") {
+        handle_file_info(connection, request);
+    } else if (command == "FILE_GET") {
+        handle_file_get(connection, request);
     } else if (command == "CUSTOM") {
         handle_custom(connection, request);
     } else {
@@ -618,6 +662,7 @@ void ChatServer::handle_file_done(const std::shared_ptr<Connection>& connection,
     std::string request_id = request_id_or_zero(request);
     std::string transfer_id = request.get_or("transfer_id", "");
     FileTransfer transfer;
+    MessageRecord record;
     comm::ResponseCode error_code = comm::ResponseCode::Ok;
     std::string error_message;
     std::string sender = connection->user();
@@ -641,6 +686,18 @@ void ChatServer::handle_file_done(const std::shared_ptr<Connection>& connection,
             } else {
                 it->second.done = true;
                 transfer = it->second;
+                record.id = next_message_id();
+                record.sender = transfer.sender;
+                record.room = transfer.room;
+                record.kind = "file";
+                record.created_at = now_string();
+                record.filename = transfer.filename;
+                record.file_size = transfer.expected_size;
+                record.checksum = checksum;
+                record.data = transfer.data;
+                record.recalled = false;
+                messages_[record.id] = record;
+                transfers_.erase(it);
             }
         }
     }
@@ -651,16 +708,109 @@ void ChatServer::handle_file_done(const std::shared_ptr<Connection>& connection,
 
     comm::Frame response = comm::make_response(request_id, comm::ResponseCode::Ok, "file transfer complete");
     response.fields["transfer_id"] = transfer_id;
+    response.fields["message_id"] = record.id;
+    response.fields["filename"] = record.filename;
+    response.fields["size"] = std::to_string(record.file_size);
+    response.fields["checksum"] = record.checksum;
     send_response(response, connection);
 
     comm::Frame event = comm::make_event("FILE_DONE");
+    event.fields["message_id"] = record.id;
     event.fields["transfer_id"] = transfer.id;
     event.fields["room"] = transfer.room;
     event.fields["sender"] = transfer.sender;
     event.fields["filename"] = transfer.filename;
     event.fields["size"] = std::to_string(transfer.expected_size);
-    event.fields["checksum"] = comm::sha256_hex(transfer.data);
+    event.fields["checksum"] = record.checksum;
     broadcast_to_room(transfer.room, event);
+}
+
+void ChatServer::handle_file_info(const std::shared_ptr<Connection>& connection, const comm::Frame& request) {
+    if (!require_auth(connection, request)) {
+        return;
+    }
+    std::string request_id = request_id_or_zero(request);
+    std::string file_id = request.get_or("file_id", "");
+    MessageRecord record;
+    comm::ResponseCode error_code = comm::ResponseCode::Ok;
+    std::string error_message;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = messages_.find(file_id);
+        if (file_id.empty()) {
+            error_code = comm::ResponseCode::BadRequest;
+            error_message = "invalid file id";
+        } else if (it == messages_.end() || it->second.kind != "file" || it->second.recalled) {
+            error_code = comm::ResponseCode::NotFound;
+            error_message = "file message not found";
+        } else {
+            record = it->second;
+        }
+    }
+    if (error_code == comm::ResponseCode::Ok && !connection->in_room(record.room)) {
+        error_code = comm::ResponseCode::Forbidden;
+        error_message = "join room first";
+    }
+    if (error_code != comm::ResponseCode::Ok) {
+        send_response(connection, request_id, error_code, error_message);
+        return;
+    }
+
+    bool text = is_text_data(record.data);
+    comm::Frame response = comm::make_response(
+        request_id,
+        comm::ResponseCode::Ok,
+        text ? "file info" : "unsupported binary format");
+    response.fields["file_id"] = record.id;
+    response.fields["filename"] = record.filename;
+    response.fields["size"] = std::to_string(record.file_size);
+    response.fields["checksum"] = record.checksum;
+    response.fields["format"] = text ? "text" : "binary";
+    if (text) {
+        response.fields["preview"] = first_lines(record.data, 3);
+    }
+    send_response(response, connection);
+}
+
+void ChatServer::handle_file_get(const std::shared_ptr<Connection>& connection, const comm::Frame& request) {
+    if (!require_auth(connection, request)) {
+        return;
+    }
+    std::string request_id = request_id_or_zero(request);
+    std::string file_id = request.get_or("file_id", "");
+    MessageRecord record;
+    comm::ResponseCode error_code = comm::ResponseCode::Ok;
+    std::string error_message;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = messages_.find(file_id);
+        if (file_id.empty()) {
+            error_code = comm::ResponseCode::BadRequest;
+            error_message = "invalid file id";
+        } else if (it == messages_.end() || it->second.kind != "file" || it->second.recalled) {
+            error_code = comm::ResponseCode::NotFound;
+            error_message = "file message not found";
+        } else {
+            record = it->second;
+        }
+    }
+    if (error_code == comm::ResponseCode::Ok && !connection->in_room(record.room)) {
+        error_code = comm::ResponseCode::Forbidden;
+        error_message = "join room first";
+    }
+    if (error_code != comm::ResponseCode::Ok) {
+        send_response(connection, request_id, error_code, error_message);
+        return;
+    }
+
+    comm::Frame response = comm::make_response(request_id, comm::ResponseCode::Ok, "file data");
+    response.fields["file_id"] = record.id;
+    response.fields["filename"] = record.filename;
+    response.fields["size"] = std::to_string(record.file_size);
+    response.fields["checksum"] = record.checksum;
+    response.fields["data_encoding"] = "base64url";
+    response.fields["data"] = base64url_encode(record.data);
+    send_response(response, connection);
 }
 
 void ChatServer::handle_custom(const std::shared_ptr<Connection>& connection, const comm::Frame& request) {

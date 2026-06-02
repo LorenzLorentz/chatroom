@@ -58,6 +58,10 @@ private:
         std::string quote_id;
         std::string forward_from;
         std::string created_at;
+        std::string filename;
+        std::size_t file_size = 0;
+        std::string checksum;
+        std::string data;
         bool recalled;
     };
 
@@ -86,6 +90,8 @@ private:
     void handle_file_offer(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_file_chunk(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_file_done(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
+    void handle_file_info(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
+    void handle_file_get(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
     void handle_custom(const std::shared_ptr<Connection>& connection, const comm::Frame& request);
 
     bool require_auth(const std::shared_ptr<Connection>& connection, const comm::Frame& request);

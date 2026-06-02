@@ -56,6 +56,8 @@ private:
     void print_response(const comm::Frame& response);
     void print_help();
     bool send_file(const std::string& room, const std::string& path);
+    bool show_file_info(const std::string& file_id);
+    bool save_file(const std::string& file_id, const std::string& path);
     std::string next_request_id();
     bool enable_raw_mode();
     void disable_raw_mode();
